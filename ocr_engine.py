@@ -149,8 +149,11 @@ def _run_paddle_ocr(
             confidence=float(confidence),
         ))
 
-    regions.sort(key=lambda r: (r.y_min, r.x_min))
-    logger.info("PaddleOCR extracted %d regions", len(regions))
+    regions = _reading_order_sort(regions)
+    logger.info(
+        "PaddleOCR extracted %d regions (sorted into reading order)",
+        len(regions),
+    )
     return regions
 
 
@@ -169,6 +172,66 @@ UNICODE_SCRIPT_RANGES: list[tuple[int, int, str]] = [
     (0x0400, 0x04FF, "rus_Cyrl"),   # Cyrillic
     (0x4E00, 0x9FFF, "zho_Hans"),   # CJK Unified Ideographs (Chinese fallback)
 ]
+# ── ADD near the top of the module, after the UNICODE_SCRIPT_RANGES block ──
+
+def _reading_order_sort(regions: list["DetectedRegion"]) -> list["DetectedRegion"]:
+    """
+    Sort regions into human reading order (top-to-bottom, left-to-right)
+    using row-band clustering.
+
+    Why: naive sort by (y_min, x_min) puts boxes into wrong rows when tops
+    of same-row boxes differ by a few pixels — which is normal OCR output.
+
+    Algorithm:
+      1. Compute median box height H across all regions.
+      2. Sort regions by y_center.
+      3. Walk regions; start a new row whenever the y_center gap from the
+         previous row's median exceeds ROW_GAP_RATIO * H.
+      4. Within each row, sort by x_min.
+      5. Emit rows in top-to-bottom order.
+
+    Complexity: O(n log n). Safe on empty input.
+    """
+    if len(regions) <= 1:
+        return list(regions)
+
+    ROW_GAP_RATIO = 0.6   # tuned for PaddleOCR line spacing
+
+    heights = [max(r.height, 1) for r in regions]
+    median_h = sorted(heights)[len(heights) // 2]
+    row_threshold = median_h * ROW_GAP_RATIO
+
+    # 1. Sort by y_center to walk top-down
+    def y_center(r: "DetectedRegion") -> float:
+        return (r.y_min + r.y_max) / 2.0
+
+    by_y = sorted(regions, key=y_center)
+
+    # 2. Cluster into rows
+    rows: list[list["DetectedRegion"]] = []
+    current_row: list["DetectedRegion"] = [by_y[0]]
+    current_row_center = y_center(by_y[0])
+
+    for r in by_y[1:]:
+        c = y_center(r)
+        if abs(c - current_row_center) <= row_threshold:
+            current_row.append(r)
+            # Update row center as running median of members
+            centers = sorted(y_center(x) for x in current_row)
+            current_row_center = centers[len(centers) // 2]
+        else:
+            rows.append(current_row)
+            current_row = [r]
+            current_row_center = c
+    rows.append(current_row)
+
+    # 3. Sort each row left-to-right, then flatten
+    ordered: list["DetectedRegion"] = []
+    for row in rows:
+        row.sort(key=lambda r: r.x_min)
+        ordered.extend(row)
+
+    return ordered
 
 
 def _classify_script(text: str) -> Optional[str]:

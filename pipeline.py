@@ -13,14 +13,15 @@ from PIL import Image
 
 from config import NLLB_TO_DISPLAY, SUPPORTED_LANGUAGES
 from language_detector import detect_language
-from ocr_engine import DetectedRegion, extract_text_regions
+from ocr_engine import DetectedRegion, extract_text_regions, _reading_order_sort
 from translation_router import route_translation_batch, decide_backend
 from image_reconstructor import reconstruct_image
+from text_normalizer import normalize_ocr_token, is_translation_junk
 
 logger = logging.getLogger(__name__)
 
 # Upscale images below this width to improve OCR on small text.
-# EasyOCR performs significantly better on text ≥ 20px tall.
+# PaddleOCR (like EasyOCR) performs significantly better on text ≥ 20px tall.
 MIN_OCR_WIDTH: int = 1200
 
 # Lower OCR confidence threshold for auto-detect pass to catch more text.
@@ -53,7 +54,6 @@ def _preprocess_image(pil_image: Image.Image) -> np.ndarray:
         arr = cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
 
     # ── Contrast enhancement via CLAHE on the luminance channel ────────────
-    # Converts RGB → LAB → equalize L → LAB → RGB
     lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)
     l, a, b = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -64,7 +64,7 @@ def _preprocess_image(pil_image: Image.Image) -> np.ndarray:
     # ── Mild denoising (preserve text edges) ──────────────────────────────
     denoised = cv2.fastNlMeansDenoisingColored(
         arr, None,
-        h=7,             # reduced from 10 to keep more detail
+        h=7,
         hColor=7,
         templateWindowSize=7,
         searchWindowSize=21,
@@ -84,7 +84,6 @@ def _deduplicate_regions(
         return regions
 
     def bbox_iou(a: DetectedRegion, b: DetectedRegion) -> float:
-        """Intersection-over-Union of two axis-aligned bounding boxes."""
         x1 = max(a.x_min, b.x_min)
         y1 = max(a.y_min, b.y_min)
         x2 = min(a.x_max, b.x_max)
@@ -97,7 +96,6 @@ def _deduplicate_regions(
         union = area_a + area_b - inter
         return inter / union if union > 0 else 0.0
 
-    # Sort by confidence descending; keep only regions not overlapped by earlier ones
     sorted_regions = sorted(regions, key=lambda r: -r.confidence)
     kept: list[DetectedRegion] = []
     for r in sorted_regions:
@@ -108,9 +106,7 @@ def _deduplicate_regions(
     if removed > 0:
         logger.info("Deduplicated %d overlapping regions", removed)
 
-    # Re-sort top-to-bottom
-    kept.sort(key=lambda r: (r.y_min, r.x_min))
-    return kept
+    return _reading_order_sort(kept)
 
 
 def _build_text_report(regions, translated_texts, src_nllb, tgt_nllb, backend_used) -> str:
@@ -183,6 +179,26 @@ def run_translation_pipeline(
     # ── Step 2b: Deduplicate overlapping regions ───────────────────────────
     regions = _deduplicate_regions(regions, iou_threshold=0.5)
     logger.info("After deduplication: %d unique regions", len(regions))
+
+    # ── Step 2c: Normalize OCR tokens & drop junk ─────────────────────────
+    normalized: list[DetectedRegion] = []
+    dropped = 0
+    for r in regions:
+        r.text = normalize_ocr_token(r.text)
+        if is_translation_junk(r.text):
+            dropped += 1
+            continue
+        normalized.append(r)
+    regions = normalized
+    if dropped:
+        logger.info("Dropped %d junk/decorative regions", dropped)
+    if not regions:
+        return (
+            pil_image,
+            "All detected text was decorative / non-translatable.",
+            "",
+            source_lang_display or "Unknown",
+        )
 
     # ── Step 3: Confirm source language ────────────────────────────────────
     src_nllb = detected_nllb

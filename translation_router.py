@@ -18,6 +18,7 @@ import re
 from enum import Enum, auto
 
 from config import OPUS_MT_ROUTES
+from text_normalizer import is_translation_junk, normalize_ocr_token
 
 logger = logging.getLogger(__name__)
 
@@ -125,36 +126,29 @@ def decide_backend(
 
 
 def _is_translatable(text: str) -> bool:
-    """Reject empty, single-char, and garbage strings."""
-    if not text or not text.strip():
+    """
+    Reject empty, single-char, decorative, and garbage strings.
+    Uses text_normalizer's junk detector for consistency across the pipeline.
+    """
+    if is_translation_junk(text):
         return False
 
     cleaned = text.strip()
     if len(cleaned) < MIN_TRANSLATABLE_LENGTH:
         return False
 
-    # OCR garbage marker
+    # OCR garbage marker (unchanged legacy rule)
     if "#" in cleaned:
-        hash_ratio = cleaned.count("#") / len(cleaned)
-        if hash_ratio > 0.1:
+        if cleaned.count("#") / len(cleaned) > 0.1:
             return False
 
-    # Must contain at least one letter/CJK/Arabic/Hindi/Thai character
-    has_meaningful = bool(re.search(
-        r"[a-zA-Z\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff"
-        r"\uac00-\ud7af\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]",
-        cleaned,
-    ))
-    if not has_meaningful:
-        return False
-
+    # Meaningful-char density (unchanged legacy rule)
     meaningful_chars = len(re.findall(
         r"[a-zA-Z\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff"
         r"\uac00-\ud7af\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]",
         cleaned,
     ))
-    ratio = meaningful_chars / len(cleaned)
-    return ratio >= 0.3
+    return (meaningful_chars / len(cleaned)) >= 0.3
 
 
 def _preprocess_katakana(text: str) -> str:
@@ -177,27 +171,81 @@ def _check_fixed_translations(text: str, src: str, tgt: str) -> str | None:
     """
     Return a pre-defined translation for known common phrases.
     Only applies for jpn_Jpan → eng_Latn currently.
+
+    Correctness rules (fixes prior bug where 商品名 → "Product 名"):
+      - Exact-match takes precedence.
+      - Substring replacement processes keys in DESCENDING length order,
+        so longer phrases match before shorter overlapping ones
+        (e.g., "全国送料無料" before "送料無料" before "送料" if added).
+      - Substring replacement only fires when the surrounding characters
+        are NOT the same script as the key. This prevents mid-word splits
+        like 商品名 (kanji-kanji) where 商品 is a fixed phrase.
     """
     if src != "jpn_Jpan" or tgt != "eng_Latn":
         return None
 
     cleaned = text.strip()
 
-    # Exact match
+    # Exact match (fast path)
     if cleaned in FIXED_TRANSLATIONS_JA_EN:
         return FIXED_TRANSLATIONS_JA_EN[cleaned]
 
-    # Contained phrase — replace inline for mixed strings like "半35,800 (税込)"
-    if any(phrase in cleaned for phrase in FIXED_TRANSLATIONS_JA_EN):
-        result = cleaned
-        for jp, en in FIXED_TRANSLATIONS_JA_EN.items():
-            result = result.replace(jp, f" {en} ")
-        result = re.sub(r"\s+", " ", result).strip()
-        # If the result is now mostly Latin, return it — no need for MT
-        if _mostly_latin(result):
-            return result
+    # Sort keys longest-first for greedy multi-substring matching.
+    sorted_items = sorted(
+        FIXED_TRANSLATIONS_JA_EN.items(),
+        key=lambda kv: -len(kv[0]),
+    )
 
+    result = cleaned
+    changed = False
+    for jp, en in sorted_items:
+        if jp not in result:
+            continue
+        if not _is_safe_substring_match(result, jp):
+            continue
+        result = result.replace(jp, f" {en} ")
+        changed = True
+
+    if not changed:
+        return None
+
+    result = re.sub(r"\s+", " ", result).strip()
+
+    if _mostly_latin(result):
+        return result
     return None
+
+
+# Kanji unicode range for the "same-script" boundary check.
+_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_safe_substring_match(haystack: str, needle: str) -> bool:
+    """
+    True if every occurrence of `needle` inside `haystack` is bounded on
+    both sides by a character of a DIFFERENT script (or is at a string
+    boundary). Prevents splitting kanji compounds.
+
+    Example:
+      _is_safe_substring_match("商品名", "商品") → False   (品 followed by 名, both kanji)
+      _is_safe_substring_match("(商品)", "商品") → True    (bounded by parens)
+      _is_safe_substring_match("送料無料キャンペーン", "送料無料") → True (followed by katakana)
+    """
+    # Only meaningful when needle contains kanji (mostly the risky case)
+    if not _KANJI_RE.search(needle):
+        return True
+
+    n = len(needle)
+    idx = 0
+    while True:
+        pos = haystack.find(needle, idx)
+        if pos < 0:
+            return True
+        left_ok  = pos == 0                  or not _KANJI_RE.match(haystack[pos - 1])
+        right_ok = pos + n >= len(haystack)  or not _KANJI_RE.match(haystack[pos + n])
+        if not (left_ok and right_ok):
+            return False
+        idx = pos + n
 
 
 def _mostly_latin(text: str) -> bool:
