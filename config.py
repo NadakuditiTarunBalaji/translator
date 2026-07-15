@@ -3,13 +3,24 @@ config.py
 ─────────
 Central configuration for the hybrid multilingual image translation pipeline.
 
-OCR: EasyOCR (replaces PaddleOCR due to paddlepaddle==3.3.1 OneDNN
-     incompatibility with paddleocr==2.7.3 pre-trained model weights)
-Language Detection: fastText
-Translation: Helsinki OPUS-MT (common) + NLLB-200 (rare)
+Stack:
+  OCR:                 PaddleOCR 2.7.3 + PaddlePaddle 2.6.2 (CPU)
+  Language Detection:  fastText
+  Common Translation:  Helsinki OPUS-MT
+  Rare Translation:    NLLB-200 Distilled 600M
 """
 
 from __future__ import annotations
+
+from pathlib import Path
+
+# ── Project root & font directory ─────────────────────────────────────────
+# Anchor paths to this file's location, not the process CWD.
+# This prevents silent font-load failures when the app is launched from a
+# different working directory (IDE, service, subprocess, etc.).
+_PROJECT_ROOT: Path = Path(__file__).resolve().parent
+_FONT_DIR:     Path = _PROJECT_ROOT / "fonts"
+
 
 # ── Display name → NLLB-200 language code ─────────────────────────────────
 SUPPORTED_LANGUAGES: dict[str, str] = {
@@ -35,38 +46,10 @@ SUPPORTED_LANGUAGES: dict[str, str] = {
     "Traditional Chinese": "zho_Hant",
 }
 
-# ── NLLB code → display name ───────────────────────────────────────────────
 NLLB_TO_DISPLAY: dict[str, str] = {
     nllb: display for display, nllb in SUPPORTED_LANGUAGES.items()
 }
 
-# ── NLLB code → EasyOCR language code(s) ──────────────────────────────────
-# EasyOCR language codes:
-# https://www.jaided.ai/easyocr/
-EASYOCR_LANG_MAP: dict[str, list[str]] = {
-    "eng_Latn": ["en"],
-    "jpn_Jpan": ["ja"],
-    "zho_Hans": ["ch_sim"],
-    "zho_Hant": ["ch_tra"],
-    "kor_Hang": ["ko"],
-    "ara_Arab": ["ar"],
-    "fra_Latn": ["fr"],
-    "deu_Latn": ["de"],
-    "spa_Latn": ["es"],
-    "rus_Cyrl": ["ru"],
-    "ita_Latn": ["it"],
-    "por_Latn": ["pt"],
-    "hin_Deva": ["hi"],
-    "tur_Latn": ["tr"],
-    "vie_Latn": ["vi"],
-    "tha_Thai": ["th"],
-    "ind_Latn": ["id"],
-    "nld_Latn": ["nl"],
-    "pol_Latn": ["pl"],
-    "swe_Latn": ["sv"],
-}
-
-# ── NLLB code → PaddleOCR language code (kept for reference, not used) ─────
 PADDLEOCR_LANG_MAP: dict[str, str] = {
     "eng_Latn": "en",
     "jpn_Jpan": "japan",
@@ -74,7 +57,7 @@ PADDLEOCR_LANG_MAP: dict[str, str] = {
     "zho_Hant": "chinese_cht",
     "kor_Hang": "korean",
     "ara_Arab": "arabic",
-    "fra_Latn": "fr",
+    "fra_Latn": "french",
     "deu_Latn": "german",
     "spa_Latn": "es",
     "rus_Cyrl": "ru",
@@ -90,31 +73,19 @@ PADDLEOCR_LANG_MAP: dict[str, str] = {
     "swe_Latn": "sv",
 }
 
-# ── fastText label → NLLB code ─────────────────────────────────────────────
 FASTTEXT_TO_NLLB: dict[str, str] = {
-    "eng_Latn": "eng_Latn",
-    "jpn_Jpan": "jpn_Jpan",
-    "zho_Hans": "zho_Hans",
-    "zho_Hant": "zho_Hant",
-    "kor_Hang": "kor_Hang",
-    "ara_Arab": "ara_Arab",
-    "fra_Latn": "fra_Latn",
-    "deu_Latn": "deu_Latn",
-    "spa_Latn": "spa_Latn",
-    "rus_Cyrl": "rus_Cyrl",
-    "ita_Latn": "ita_Latn",
-    "por_Latn": "por_Latn",
-    "hin_Deva": "hin_Deva",
-    "tur_Latn": "tur_Latn",
-    "vie_Latn": "vie_Latn",
-    "tha_Thai": "tha_Thai",
-    "ind_Latn": "ind_Latn",
-    "nld_Latn": "nld_Latn",
-    "pol_Latn": "pol_Latn",
-    "swe_Latn": "swe_Latn",
+    "eng_Latn": "eng_Latn", "jpn_Jpan": "jpn_Jpan",
+    "zho_Hans": "zho_Hans", "zho_Hant": "zho_Hant",
+    "kor_Hang": "kor_Hang", "ara_Arab": "ara_Arab",
+    "fra_Latn": "fra_Latn", "deu_Latn": "deu_Latn",
+    "spa_Latn": "spa_Latn", "rus_Cyrl": "rus_Cyrl",
+    "ita_Latn": "ita_Latn", "por_Latn": "por_Latn",
+    "hin_Deva": "hin_Deva", "tur_Latn": "tur_Latn",
+    "vie_Latn": "vie_Latn", "tha_Thai": "tha_Thai",
+    "ind_Latn": "ind_Latn", "nld_Latn": "nld_Latn",
+    "pol_Latn": "pol_Latn", "swe_Latn": "swe_Latn",
 }
 
-# ── OPUS-MT routing table ──────────────────────────────────────────────────
 OPUS_MT_ROUTES: dict[tuple[str, str], str] = {
     # To English
     ("jpn_Jpan", "eng_Latn"): "Helsinki-NLP/opus-mt-ja-en",
@@ -150,7 +121,7 @@ OPUS_MT_ROUTES: dict[tuple[str, str], str] = {
     ("eng_Latn", "swe_Latn"): "Helsinki-NLP/opus-mt-en-sv",
     ("eng_Latn", "tur_Latn"): "Helsinki-NLP/opus-mt-en-tr",
     ("eng_Latn", "vie_Latn"): "Helsinki-NLP/opus-mt-en-vi",
-    # Cross-language
+    # Cross-language common
     ("fra_Latn", "deu_Latn"): "Helsinki-NLP/opus-mt-fr-de",
     ("deu_Latn", "fra_Latn"): "Helsinki-NLP/opus-mt-de-fr",
     ("fra_Latn", "spa_Latn"): "Helsinki-NLP/opus-mt-fr-es",
@@ -161,43 +132,24 @@ OPUS_MT_ROUTES: dict[tuple[str, str], str] = {
     ("deu_Latn", "rus_Cyrl"): "Helsinki-NLP/opus-mt-de-ru",
 }
 
-# ── Model identifiers ──────────────────────────────────────────────────────
 NLLB_MODEL_ID:     str = "facebook/nllb-200-distilled-600M"
 FASTTEXT_MODEL_ID: str = "facebook/fasttext-language-identification"
 
-# ── OCR confidence threshold ───────────────────────────────────────────────
 OCR_CONFIDENCE_THRESHOLD: float = 0.3
 
-# ── Font paths ─────────────────────────────────────────────────────────────
+
+# ── Font paths (absolute, anchored to this file's directory) ─────────────
 FONT_PATHS: dict[str, str] = {
-    "default":    "fonts/NotoSans-Regular.ttf",
-    "cjk":        "fonts/NotoSansCJK-Regular.ttc",
-    "arabic":     "fonts/NotoSansArabic-Regular.ttf",
-    "latin":      "fonts/NotoSans-Regular.ttf",
-    "devanagari": "fonts/NotoSansDevanagari-Regular.ttf",
-    "thai":       "fonts/NotoSansThai-Regular.ttf",
+    "default":    str(_FONT_DIR / "NotoSans-Regular.ttf"),
+    "cjk":        str(_FONT_DIR / "NotoSansCJK-Regular.ttc"),
+    "arabic":     str(_FONT_DIR / "NotoSansArabic-Regular.ttf"),
+    "latin":      str(_FONT_DIR / "NotoSans-Regular.ttf"),
+    "devanagari": str(_FONT_DIR / "NotoSansDevanagari-Regular.ttf"),
+    "thai":       str(_FONT_DIR / "NotoSansThai-Regular.ttf"),
 }
+
 
 CJK_LANGUAGES:        frozenset[str] = frozenset({"jpn_Jpan", "zho_Hans", "zho_Hant", "kor_Hang"})
 ARABIC_LANGUAGES:     frozenset[str] = frozenset({"ara_Arab"})
 DEVANAGARI_LANGUAGES: frozenset[str] = frozenset({"hin_Deva"})
 THAI_LANGUAGES:       frozenset[str] = frozenset({"tha_Thai"})
-
-# ── EasyOCR: languages that can ONLY be paired with English ───────────────
-# EasyOCR restricts certain script models to English-only companions.
-# Attempting to combine ch_sim/ch_tra/ja/ko/ar with each other causes:
-# "X is only compatible with English"
-EASYOCR_EXCLUSIVE_WITH_ENGLISH: frozenset[str] = frozenset({
-    "ch_sim",
-    "ch_tra",
-    "ja",
-    "ko",
-    "ar",
-    "hi",
-    "th",
-})
-
-# ── EasyOCR auto-detect language: used when source is unknown ─────────────
-# We use English-only for the initial OCR pass during auto-detection.
-# After fastText identifies the language, we re-run with the correct model.
-EASYOCR_AUTO_DETECT_LANG: list[str] = ["en"]

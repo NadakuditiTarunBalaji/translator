@@ -1,5 +1,5 @@
 """
-Level 1: Config module tests
+Level 1: Config module tests (PaddleOCR version).
 Verifies all required data structures exist and are well-formed.
 """
 import sys
@@ -32,21 +32,32 @@ def test_nllb_to_display(config):
     print("  ✅ Reverse mapping consistent")
 
 
-def test_easyocr_maps(config):
-    print("\n[TEST 1.4] EasyOCR maps...")
-    assert "EASYOCR_LANG_MAP" in dir(config)
-    assert config.EASYOCR_LANG_MAP["jpn_Jpan"] == ["ja"]
-    assert config.EASYOCR_LANG_MAP["zho_Hans"] == ["ch_sim"]
-    assert "EASYOCR_EXCLUSIVE_WITH_ENGLISH" in dir(config)
-    assert "ch_sim" in config.EASYOCR_EXCLUSIVE_WITH_ENGLISH
-    assert "ja" in config.EASYOCR_EXCLUSIVE_WITH_ENGLISH
-    print("  ✅ EasyOCR maps valid")
+def test_paddleocr_maps(config):
+    print("\n[TEST 1.4] PaddleOCR maps...")
+    assert "PADDLEOCR_LANG_MAP" in dir(config), \
+        "PADDLEOCR_LANG_MAP not defined in config"
+
+    assert config.PADDLEOCR_LANG_MAP["eng_Latn"] == "en"
+    assert config.PADDLEOCR_LANG_MAP["jpn_Jpan"] == "japan"
+    assert config.PADDLEOCR_LANG_MAP["zho_Hans"] == "ch"
+    assert config.PADDLEOCR_LANG_MAP["zho_Hant"] == "chinese_cht"
+    assert config.PADDLEOCR_LANG_MAP["kor_Hang"] == "korean"
+    assert config.PADDLEOCR_LANG_MAP["ara_Arab"] == "arabic"
+    assert config.PADDLEOCR_LANG_MAP["fra_Latn"] == "french"
+    assert config.PADDLEOCR_LANG_MAP["deu_Latn"] == "german"
+
+    missing = [
+        nllb for nllb in config.SUPPORTED_LANGUAGES.values()
+        if nllb not in config.PADDLEOCR_LANG_MAP
+    ]
+    assert not missing, f"Missing PaddleOCR mappings for: {missing}"
+
+    print(f"  ✅ PaddleOCR maps valid ({len(config.PADDLEOCR_LANG_MAP)} languages)")
 
 
 def test_opus_mt_routes(config):
     print("\n[TEST 1.5] OPUS-MT routes...")
     assert isinstance(config.OPUS_MT_ROUTES, dict)
-    # Must have common pairs
     assert ("jpn_Jpan", "eng_Latn") in config.OPUS_MT_ROUTES
     assert ("eng_Latn", "jpn_Jpan") in config.OPUS_MT_ROUTES
     for key, model_id in config.OPUS_MT_ROUTES.items():
@@ -75,7 +86,6 @@ def test_font_paths(config):
     assert "cjk" in config.FONT_PATHS
     assert "arabic" in config.FONT_PATHS
     print("  ✅ Font path keys present")
-    # Note: actual file existence is checked in image_reconstructor test
 
 
 def run():
@@ -85,7 +95,7 @@ def run():
     cfg = test_config_imports()
     test_supported_languages(cfg)
     test_nllb_to_display(cfg)
-    test_easyocr_maps(cfg)
+    test_paddleocr_maps(cfg)
     test_opus_mt_routes(cfg)
     test_model_ids(cfg)
     test_constants(cfg)

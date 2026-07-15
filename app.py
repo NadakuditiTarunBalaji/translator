@@ -1,4 +1,19 @@
+"""
+app.py — entry point.
+
+IMPORTANT: torch must be imported before paddle to prevent a Windows
+DLL search-order conflict. paddlepaddle bundles Intel OpenMP/MKL DLLs
+that shadow torch's own copies; if paddle loads first, torch fails with
+WinError 127 on shm.dll. See troubleshooting notes in README.
+"""
 from __future__ import annotations
+
+# ── DLL load order guard (must run before ANY project import) ────────────
+import torch                     # noqa: F401  (side-effect import)
+import torch.multiprocessing     # noqa: F401  (pre-loads shm.dll safely)
+# ─────────────────────────────────────────────────────────────────────────
+
+# ...your existing imports below (gradio, config, ocr_engine, etc.)
 
 import logging
 import tempfile

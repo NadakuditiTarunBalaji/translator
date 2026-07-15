@@ -1,5 +1,5 @@
 """
-image_reconstructor.py — updated with better text fitting.
+image_reconstructor.py — with font fallback chain and glyph-coverage detection.
 """
 
 from __future__ import annotations
@@ -17,12 +17,34 @@ from ocr_engine import DetectedRegion
 logger = logging.getLogger(__name__)
 
 MIN_FONT_SIZE: int = 8
-MAX_FONT_SIZE_ABSOLUTE: int = 48   # reduced from 72
-# Font size cannot exceed this fraction of the bounding box height
-MAX_FONT_HEIGHT_RATIO:  float = 0.7
+MAX_FONT_SIZE_ABSOLUTE: int = 48
+MAX_FONT_HEIGHT_RATIO: float = 0.7
+
+# ---------------------------------------------------------------------------
+# Font fallback chain.
+# Order matters: first entry that exists AND covers the string's glyphs wins.
+# Windows-safe defaults are included so rendering still works if FONT_PATHS
+# is misconfigured. Add/remove as appropriate for your deployment target.
+# ---------------------------------------------------------------------------
+_WINDOWS_CJK_FALLBACKS = [
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    r"C:\Windows\Fonts\malgun.ttf",     # Korean
+    r"C:\Windows\Fonts\simsun.ttc",     # Simplified Chinese
+]
+_WINDOWS_ARABIC_FALLBACKS = [
+    r"C:\Windows\Fonts\arial.ttf",      # has Arabic coverage on most installs
+    r"C:\Windows\Fonts\tahoma.ttf",
+]
+_WINDOWS_LATIN_FALLBACKS = [
+    r"C:\Windows\Fonts\arial.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
+]
 
 _font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 _default_font: Optional[ImageFont.ImageFont] = None
+_missing_font_warned: set[str] = set()   # dedupe log spam
 
 
 def _get_default_font() -> ImageFont.ImageFont:
@@ -32,29 +54,54 @@ def _get_default_font() -> ImageFont.ImageFont:
     return _default_font
 
 
-def _get_font_path(target_lang: str) -> Optional[str]:
-    if target_lang in CJK_LANGUAGES:
-        key = "cjk"
-    elif target_lang in ARABIC_LANGUAGES:
-        key = "arabic"
-    else:
-        key = "latin"
-
-    path = FONT_PATHS.get(key, FONT_PATHS["default"])
-
-    if not os.path.isfile(path):
-        return None
-
+def _is_valid_font_file(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
     try:
         with open(path, "rb") as f:
             header = f.read(4)
         valid = {b"\x00\x01\x00\x00", b"ttcf", b"OTTO", b"true", b"typ1"}
-        if header not in valid:
-            return None
+        return header in valid
     except Exception:
-        return None
+        return False
 
-    return path
+
+def _script_key(target_lang: str) -> str:
+    if target_lang in CJK_LANGUAGES:
+        return "cjk"
+    if target_lang in ARABIC_LANGUAGES:
+        return "arabic"
+    return "latin"
+
+
+def _candidate_font_paths(target_lang: str) -> list[str]:
+    """
+    Ordered list of font paths to try for this target language.
+    Configured paths take priority; OS fallbacks come after.
+    """
+    key = _script_key(target_lang)
+    configured = FONT_PATHS.get(key) or FONT_PATHS.get("default")
+
+    if key == "cjk":
+        os_fallbacks = _WINDOWS_CJK_FALLBACKS
+    elif key == "arabic":
+        os_fallbacks = _WINDOWS_ARABIC_FALLBACKS
+    else:
+        os_fallbacks = _WINDOWS_LATIN_FALLBACKS
+
+    candidates: list[str] = []
+    if configured:
+        candidates.append(configured)
+    candidates.extend(os_fallbacks)
+
+    # Preserve order, remove dupes.
+    seen: set[str] = set()
+    unique: list[str] = []
+    for p in candidates:
+        if p and p not in seen:
+            seen.add(p)
+            unique.append(p)
+    return unique
 
 
 def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
@@ -62,16 +109,88 @@ def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
         return _get_default_font()
 
     cache_key = (font_path, size)
-    if cache_key in _font_cache:
-        return _font_cache[cache_key]
+    cached = _font_cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     try:
         font = ImageFont.truetype(font_path, size=size)
         _font_cache[cache_key] = font
         return font
-    except Exception:
-        _font_cache[cache_key] = _get_default_font()
+    except Exception as exc:
+        if font_path not in _missing_font_warned:
+            _missing_font_warned.add(font_path)
+            logger.warning("Failed to load font '%s': %s", font_path, exc)
         return _get_default_font()
+
+
+def _font_covers_text(font: ImageFont.FreeTypeFont, text: str) -> bool:
+    """
+    True if the font has a glyph for every non-space char in `text`.
+    Uses font.getmask(ch).getbbox() — returns None when the glyph is .notdef
+    (i.e., the empty box that would be rendered).
+    """
+    try:
+        for ch in text:
+            if ch.isspace():
+                continue
+            mask = font.getmask(ch)
+            if mask is None or mask.getbbox() is None:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_font_for_text(
+    text: str,
+    target_lang: str,
+    size: int,
+) -> tuple[ImageFont.FreeTypeFont, Optional[str]]:
+    """
+    Pick the first candidate font that:
+      (a) loads successfully, and
+      (b) covers all glyphs in `text`.
+    Falls back to the first loadable font if none fully covers the text
+    (better a partial render with a real font than pure boxes from default).
+    Returns (font, resolved_path_or_None).
+    """
+    candidates = _candidate_font_paths(target_lang)
+    first_loadable: Optional[ImageFont.FreeTypeFont] = None
+    first_loadable_path: Optional[str] = None
+
+    for path in candidates:
+        if not _is_valid_font_file(path):
+            if path not in _missing_font_warned:
+                _missing_font_warned.add(path)
+                logger.warning("Font path missing or invalid: %s", path)
+            continue
+
+        font = _load_font(path, size)
+        if not isinstance(font, ImageFont.FreeTypeFont):
+            continue
+
+        if first_loadable is None:
+            first_loadable = font
+            first_loadable_path = path
+
+        if _font_covers_text(font, text):
+            return font, path
+
+    if first_loadable is not None:
+        logger.warning(
+            "No font in fallback chain fully covers text %r; "
+            "using first loadable font (%s). Missing glyphs will appear as boxes.",
+            text[:40], first_loadable_path,
+        )
+        return first_loadable, first_loadable_path
+
+    logger.error(
+        "No usable TTF/OTF font found for target_lang=%s. "
+        "Falling back to PIL default bitmap font (ASCII-only).",
+        target_lang,
+    )
+    return _get_default_font(), None
 
 
 def _sample_background_colour(
@@ -85,7 +204,6 @@ def _sample_background_colour(
 
     region = image.crop((x_min, y_min, x_max, y_max)).convert("RGB")
     pixels = np.array(region)
-
     if pixels.size == 0:
         return (255, 255, 255)
 
@@ -111,7 +229,6 @@ def _truncate_to_fit(
     font:      ImageFont.FreeTypeFont,
     box_width: int,
 ) -> str:
-    """Truncate text with ellipsis if it exceeds box width at given font."""
     try:
         bbox = draw.textbbox((0, 0), text, font=font)
         if bbox[2] - bbox[0] <= box_width:
@@ -120,7 +237,6 @@ def _truncate_to_fit(
         return text
 
     ellipsis = "…"
-    # Binary search for longest prefix that fits with ellipsis
     lo, hi = 0, len(text)
     best = text[:1] + ellipsis
     while lo <= hi:
@@ -139,30 +255,28 @@ def _truncate_to_fit(
 
 
 def _fit_font_to_box(
-    draw:       ImageDraw.ImageDraw,
-    text:       str,
-    font_path:  Optional[str],
-    box_width:  int,
-    box_height: int,
+    draw:        ImageDraw.ImageDraw,
+    text:        str,
+    target_lang: str,
+    box_width:   int,
+    box_height:  int,
 ) -> tuple[ImageFont.FreeTypeFont, str, int, int]:
     """
-    Find best font size that fits text in box.
-    Caps font size relative to box height to prevent giant text.
-    Returns (font, possibly_truncated_text, text_width, text_height).
+    Binary-search the largest size at which `text` fits the box, using a font
+    resolved from the fallback chain (with glyph-coverage awareness).
     """
-    # Cap max size based on box height
     max_size = min(
         MAX_FONT_SIZE_ABSOLUTE,
         max(MIN_FONT_SIZE, int(box_height * MAX_FONT_HEIGHT_RATIO)),
     )
 
     low, high = MIN_FONT_SIZE, max_size
-    best_font = _load_font(font_path, MIN_FONT_SIZE)
+    best_font, _ = _resolve_font_for_text(text, target_lang, MIN_FONT_SIZE)
     best_w, best_h = box_width, box_height
 
     while low <= high:
         mid = (low + high) // 2
-        font = _load_font(font_path, mid)
+        font, _ = _resolve_font_for_text(text, target_lang, mid)
 
         try:
             bbox = draw.textbbox((0, 0), text, font=font)
@@ -178,10 +292,8 @@ def _fit_font_to_box(
         else:
             high = mid - 1
 
-    # If even MIN size doesn't fit width-wise, truncate the text
     final_text = _truncate_to_fit(draw, text, best_font, box_width)
 
-    # Recompute size after truncation
     try:
         bbox = draw.textbbox((0, 0), final_text, font=best_font)
         best_w = bbox[2] - bbox[0]
@@ -205,7 +317,6 @@ def reconstruct_image(
 
     result = original_image.convert("RGB").copy()
     draw = ImageDraw.Draw(result)
-    font_path = _get_font_path(target_lang)
 
     for region, translated in zip(regions, translated_texts):
         if not translated or not translated.strip():
@@ -221,7 +332,7 @@ def reconstruct_image(
         fg = _determine_text_colour(bg)
 
         font, final_text, tw, th = _fit_font_to_box(
-            draw, translated, font_path, box_w, box_h
+            draw, translated, target_lang, box_w, box_h
         )
 
         tx = x_min + (box_w - tw) // 2

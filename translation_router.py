@@ -244,52 +244,52 @@ def _sanitize_output(text: str) -> str:
 
 
 def route_translation(text: str, src_nllb: str, tgt_nllb: str) -> str:
-    """Single-text translation with all quality improvements."""
+    """Single-text translation."""
     if not text or not text.strip() or src_nllb == tgt_nllb:
         return text
 
     if not _is_translatable(text):
         return text
 
-    # ── Check translation cache first ──────────────────────────────────────
     cache_key = (text, src_nllb, tgt_nllb)
     if cache_key in _translation_cache:
         return _translation_cache[cache_key]
 
-    # ── Check fixed translations dictionary ────────────────────────────────
     fixed = _check_fixed_translations(text, src_nllb, tgt_nllb)
     if fixed is not None:
         _translation_cache[cache_key] = fixed
         return fixed
 
-    # ── Preprocess: replace katakana loanwords ─────────────────────────────
     preprocessed = _preprocess_katakana(text)
-
-    # ── Route to backend ───────────────────────────────────────────────────
     backend = decide_backend(src_nllb, tgt_nllb, text_length=len(preprocessed))
 
     try:
         if backend == TranslationBackend.OPUS_MT:
-            from opus_translator import translate_with_opus
+            from opus_translator import translate_with_opus       # SINGLE
             raw = translate_with_opus(preprocessed, src_nllb, tgt_nllb)
         else:
-            from nllb_translator import translate_with_nllb
+            from nllb_translator import translate_with_nllb        # SINGLE
             raw = translate_with_nllb(preprocessed, src_nllb, tgt_nllb)
     except Exception as exc:
-        logger.error("Translation failed for '%s': %s", text[:50], exc)
+        logger.error("Translation failed: %s", exc)
         return text
 
     clean = _sanitize_output(raw)
     _translation_cache[cache_key] = clean
     return clean
 
-
 def route_translation_batch(
     texts: list[str], src_nllb: str, tgt_nllb: str,
 ) -> list[str]:
     """
-    Batch translation with caching, katakana preprocessing, and fixed dict.
-    Deduplicates identical inputs to translate each unique string only once.
+    Windows-safe sequential batch translation.
+
+    Each text is translated one at a time via route_translation (single-text).
+    This completely avoids the HuggingFace pipeline batch/DataLoader path
+    which requires torch.shm on Windows (WinError 127: shm.dll not found).
+
+    Slower per-call than true batching but reliable on all platforms.
+    Cache + katakana preprocessing + fixed translations all still apply.
     """
     if not texts:
         return []
@@ -298,64 +298,36 @@ def route_translation_batch(
 
     result: list[str] = list(texts)
 
-    # ── Step 1: Handle cached, fixed, and non-translatable entries ─────────
-    to_translate_map: dict[str, list[int]] = {}
-    #                       ^ preprocessed text → indices in original list
-
     for i, text in enumerate(texts):
         if not _is_translatable(text):
             continue
 
+        # Check cache
         cache_key = (text, src_nllb, tgt_nllb)
         if cache_key in _translation_cache:
             result[i] = _translation_cache[cache_key]
             continue
 
+        # Check fixed translations dictionary
         fixed = _check_fixed_translations(text, src_nllb, tgt_nllb)
         if fixed is not None:
             result[i] = fixed
             _translation_cache[cache_key] = fixed
             continue
 
-        # Preprocess katakana
+        # Preprocess katakana loanwords
         preprocessed = _preprocess_katakana(text)
 
-        # If preprocessing already produced mostly Latin, skip translation
+        # If preprocessing produced mostly Latin, skip translation
         if _mostly_latin(preprocessed) and preprocessed != text:
             result[i] = preprocessed
             _translation_cache[cache_key] = preprocessed
             continue
 
-        # Group by preprocessed text for dedup
-        to_translate_map.setdefault(preprocessed, []).append(i)
-
-    if not to_translate_map:
-        return result
-
-    # ── Step 2: Batch translate unique preprocessed texts ──────────────────
-    unique_texts = list(to_translate_map.keys())
-
-    # Decide backend based on average length
-    avg_len = sum(len(t) for t in unique_texts) / len(unique_texts)
-    backend = decide_backend(src_nllb, tgt_nllb, text_length=int(avg_len))
-
-    try:
-        if backend == TranslationBackend.OPUS_MT:
-            from opus_translator import translate_with_opus_batch
-            translated = translate_with_opus_batch(unique_texts, src_nllb, tgt_nllb)
-        else:
-            from nllb_translator import translate_with_nllb_batch
-            translated = translate_with_nllb_batch(unique_texts, src_nllb, tgt_nllb)
-    except Exception as exc:
-        logger.error("Batch translation failed: %s", exc)
-        return result
-
-    # ── Step 3: Distribute translations back to original positions ─────────
-    for preprocessed, trans in zip(unique_texts, translated):
-        clean = _sanitize_output(trans)
-        for idx in to_translate_map[preprocessed]:
-            result[idx] = clean
-            original_text = texts[idx]
-            _translation_cache[(original_text, src_nllb, tgt_nllb)] = clean
+        # Translate via single-text path (no batch, no DataLoader, no shm.dll)
+        translated = route_translation(preprocessed, src_nllb, tgt_nllb)
+        clean = _sanitize_output(translated)
+        result[i] = clean
+        _translation_cache[cache_key] = clean
 
     return result

@@ -36,18 +36,18 @@ def _load_opus_pipeline(src_nllb: str, tgt_nllb: str):
     model     = MarianMTModel.from_pretrained(model_id)
     model.eval()
 
+    # NOTE: batch_size removed to avoid DataLoader/shm.dll on Windows.
+    # Batching is handled manually inside translate_with_opus_batch.
     opus_pipeline = pipeline(
         task="translation",
         model=model,
         tokenizer=tokenizer,
         device=-1,
         max_length=512,
-        batch_size=BATCH_SIZE,
     )
     _opus_pipeline_cache[key] = opus_pipeline
     logger.info("OPUS-MT cached: %s", model_id)
     return opus_pipeline
-
 
 def _split_text(text: str, max_chars: int = MAX_INPUT_CHARS) -> list[str]:
     """Split long text into model-safe chunks."""
@@ -114,11 +114,18 @@ def translate_with_opus_batch(
     tgt_nllb: str,
 ) -> list[str]:
     """
-    Translate multiple texts in one batched call.
-    Significantly faster than sequential single-text calls.
+    Batch translate multiple texts via OPUS-MT.
 
-    Empty / whitespace-only texts are passed through unchanged.
-    Returns a list of the same length and order as input.
+    IMPORTANT (Windows fix):
+      We call the pipeline WITHOUT batch_size to avoid HuggingFace's
+      DataLoader path, which requires torch.shm on Windows and fails
+      with WinError 127 (shm.dll not found) on torch >= 2.6.
+
+      Instead we pass the entire list to the pipeline in one call —
+      transformers handles internal micro-batching inside a single
+      Python process without spawning DataLoader workers.
+
+    Preserves input order. Empty strings pass through unchanged.
     """
     if not texts:
         return []
@@ -129,7 +136,7 @@ def translate_with_opus_batch(
         logger.error("Cannot load OPUS-MT for batch: %s", exc)
         return list(texts)
 
-    # Preserve original order; only send non-empty to the model
+    # Filter empty texts but remember their positions
     indexed_non_empty = [(i, t) for i, t in enumerate(texts) if t and t.strip()]
     if not indexed_non_empty:
         return list(texts)
@@ -137,17 +144,36 @@ def translate_with_opus_batch(
     inputs = [t for _, t in indexed_non_empty]
 
     try:
-        outputs = opus_pipeline(
-            inputs,
-            max_length=512,
-            batch_size=BATCH_SIZE,
-        )
+        # KEY FIX: No batch_size argument — avoids DataLoader path entirely.
+        # Transformers processes the list internally without shm.dll.
+        outputs = opus_pipeline(inputs, max_length=512)
     except Exception as exc:
         logger.error("OPUS-MT batch call failed: %s", exc)
-        return list(texts)
+        # Fallback: translate one-at-a-time (slower but always works)
+        return _fallback_sequential_opus(texts, src_nllb, tgt_nllb, opus_pipeline)
 
     results = list(texts)
     for (idx, _), out in zip(indexed_non_empty, outputs):
         results[idx] = out["translation_text"]
 
+    return results
+
+
+def _fallback_sequential_opus(
+    texts: list[str],
+    src_nllb: str,
+    tgt_nllb: str,
+    opus_pipeline,
+) -> list[str]:
+    """Last-resort sequential translation when batch fails."""
+    logger.warning("Falling back to sequential OPUS-MT translation")
+    results = list(texts)
+    for i, text in enumerate(texts):
+        if not text or not text.strip():
+            continue
+        try:
+            out = opus_pipeline(text, max_length=512)
+            results[i] = out[0]["translation_text"]
+        except Exception as exc:
+            logger.error("Sequential fallback failed on '%s': %s", text[:50], exc)
     return results

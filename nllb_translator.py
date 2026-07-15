@@ -39,13 +39,13 @@ def _load_nllb_pipeline():
     )
     model.eval()
 
+    # NOTE: batch_size removed to avoid DataLoader/shm.dll on Windows.
     _nllb_pipeline = pipeline(
         task="translation",
         model=model,
         tokenizer=tokenizer,
         device=-1,
         max_length=512,
-        batch_size=BATCH_SIZE,
     )
     logger.info("NLLB-200 cached.")
     return _nllb_pipeline
@@ -121,8 +121,8 @@ def translate_with_nllb_batch(
     tgt_nllb: str,
 ) -> list[str]:
     """
-    Batch translate multiple texts via NLLB-200.
-    Preserves input order and passes empty strings through unchanged.
+    Batch translate via NLLB-200.
+    Windows fix: no batch_size argument (avoids shm.dll load).
     """
     if not texts:
         return []
@@ -145,11 +145,23 @@ def translate_with_nllb_batch(
             src_lang=src_nllb,
             tgt_lang=tgt_nllb,
             max_length=512,
-            batch_size=BATCH_SIZE,
         )
     except Exception as exc:
-        logger.error("NLLB-200 batch call failed: %s", exc)
-        return list(texts)
+        logger.error("NLLB batch call failed: %s", exc)
+        # Fallback: sequential
+        logger.warning("Falling back to sequential NLLB translation")
+        results = list(texts)
+        for i, text in enumerate(texts):
+            if not text or not text.strip():
+                continue
+            try:
+                out = nllb_pipeline(
+                    text, src_lang=src_nllb, tgt_lang=tgt_nllb, max_length=512,
+                )
+                results[i] = out[0]["translation_text"]
+            except Exception:
+                pass
+        return results
 
     results = list(texts)
     for (idx, _), out in zip(indexed_non_empty, outputs):
