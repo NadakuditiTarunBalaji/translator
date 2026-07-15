@@ -14,6 +14,7 @@ import traceback
 import argparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import offline_mode  # noqa: F401
 
 TESTS = [
     (1, "Config",              "test_01_config"),

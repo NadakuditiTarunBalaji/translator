@@ -1,16 +1,7 @@
 """
 opus_translator.py
 ──────────────────
-Helsinki-NLP OPUS-MT translation handler.
-
-Characteristics:
-  - Each model is ~300MB
-  - Fast CPU inference (~1–3 sec per sentence)
-  - Per-language-pair models (loaded lazily and cached)
-  - Uses standard ISO 639-1 codes internally
-  - Best for: common European ↔ English, CJK ↔ English pairs
-
-Model cache: dict keyed by (src_nllb, tgt_nllb) to avoid reloading.
+Helsinki-NLP OPUS-MT translation handler with single + batch APIs.
 """
 
 from __future__ import annotations
@@ -18,7 +9,6 @@ from __future__ import annotations
 import logging
 import re
 
-import torch
 from transformers import MarianMTModel, MarianTokenizer, pipeline
 
 from config import OPUS_MT_ROUTES
@@ -26,30 +16,20 @@ from config import OPUS_MT_ROUTES
 logger = logging.getLogger(__name__)
 
 MAX_INPUT_CHARS: int = 300
+BATCH_SIZE:      int = 8
 
-# ── Model cache ────────────────────────────────────────────────────────────
 _opus_pipeline_cache: dict[tuple[str, str], object] = {}
 
 
 def _load_opus_pipeline(src_nllb: str, tgt_nllb: str):
-    """
-    Load and cache a MarianMT pipeline for the given NLLB language pair.
-
-    Raises
-    ------
-    ValueError
-        If no OPUS-MT model is configured for this pair.
-    """
+    """Load and cache MarianMT pipeline for a language pair."""
     key = (src_nllb, tgt_nllb)
     if key in _opus_pipeline_cache:
         return _opus_pipeline_cache[key]
 
     model_id = OPUS_MT_ROUTES.get(key)
     if model_id is None:
-        raise ValueError(
-            f"No OPUS-MT model for ({src_nllb}, {tgt_nllb}). "
-            "This pair should have been routed to NLLB-200."
-        )
+        raise ValueError(f"No OPUS-MT model for ({src_nllb}, {tgt_nllb})")
 
     logger.info("Loading OPUS-MT model: %s", model_id)
     tokenizer = MarianTokenizer.from_pretrained(model_id)
@@ -60,16 +40,17 @@ def _load_opus_pipeline(src_nllb: str, tgt_nllb: str):
         task="translation",
         model=model,
         tokenizer=tokenizer,
-        device=-1,          # CPU
+        device=-1,
         max_length=512,
+        batch_size=BATCH_SIZE,
     )
     _opus_pipeline_cache[key] = opus_pipeline
-    logger.info("OPUS-MT model cached: %s", model_id)
+    logger.info("OPUS-MT cached: %s", model_id)
     return opus_pipeline
 
 
 def _split_text(text: str, max_chars: int = MAX_INPUT_CHARS) -> list[str]:
-    """Split text into model-safe chunks on sentence boundaries."""
+    """Split long text into model-safe chunks."""
     if len(text) <= max_chars:
         return [text]
 
@@ -105,39 +86,68 @@ def _split_text(text: str, max_chars: int = MAX_INPUT_CHARS) -> list[str]:
 
 
 def translate_with_opus(text: str, src_nllb: str, tgt_nllb: str) -> str:
-    """
-    Translate text using Helsinki-NLP OPUS-MT.
+    """Translate a single text via OPUS-MT."""
+    if not text or not text.strip():
+        return text
 
-    Parameters
-    ----------
-    text : str
-        Text to translate.
-    src_nllb : str
-        Source NLLB code (used to look up the correct model).
-    tgt_nllb : str
-        Target NLLB code (used to look up the correct model).
-
-    Returns
-    -------
-    str
-        Translated text, or original text if translation fails.
-    """
     try:
         opus_pipeline = _load_opus_pipeline(src_nllb, tgt_nllb)
         chunks = _split_text(text)
         results = []
-
         for chunk in chunks:
             if not chunk.strip():
                 continue
             output = opus_pipeline(chunk, max_length=512)
             results.append(output[0]["translation_text"])
-
         return " ".join(results)
-
     except Exception as exc:
         logger.error(
             "OPUS-MT translation failed (%s → %s): %s",
             src_nllb, tgt_nllb, exc,
         )
         return text
+
+
+def translate_with_opus_batch(
+    texts: list[str],
+    src_nllb: str,
+    tgt_nllb: str,
+) -> list[str]:
+    """
+    Translate multiple texts in one batched call.
+    Significantly faster than sequential single-text calls.
+
+    Empty / whitespace-only texts are passed through unchanged.
+    Returns a list of the same length and order as input.
+    """
+    if not texts:
+        return []
+
+    try:
+        opus_pipeline = _load_opus_pipeline(src_nllb, tgt_nllb)
+    except Exception as exc:
+        logger.error("Cannot load OPUS-MT for batch: %s", exc)
+        return list(texts)
+
+    # Preserve original order; only send non-empty to the model
+    indexed_non_empty = [(i, t) for i, t in enumerate(texts) if t and t.strip()]
+    if not indexed_non_empty:
+        return list(texts)
+
+    inputs = [t for _, t in indexed_non_empty]
+
+    try:
+        outputs = opus_pipeline(
+            inputs,
+            max_length=512,
+            batch_size=BATCH_SIZE,
+        )
+    except Exception as exc:
+        logger.error("OPUS-MT batch call failed: %s", exc)
+        return list(texts)
+
+    results = list(texts)
+    for (idx, _), out in zip(indexed_non_empty, outputs):
+        results[idx] = out["translation_text"]
+
+    return results

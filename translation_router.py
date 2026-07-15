@@ -209,14 +209,37 @@ def _mostly_latin(text: str) -> bool:
 
 
 def _sanitize_output(text: str) -> str:
-    """Clean up translation output."""
+    """
+    Clean up translation output:
+      1. Decode HTML entities (&gt; &lt; &amp; &quot; &apos; &nbsp;)
+      2. Remove residual named entity fragments (missing semicolons)
+      3. Remove dialogue/chat markers (>>, <<)
+      4. Remove stray angle brackets and ampersands left over from
+         entity decoding (these are almost never legitimate content
+         in machine translation output)
+      5. Collapse whitespace
+    """
     if not text:
         return text
+
+    # Step 1: decode HTML entities
     text = html.unescape(text)
-    text = re.sub(r"&(?:gt|lt|amp|quot|apos);", "", text)
+
+    # Step 2: remove any residual named entity fragments (defensive)
+    text = re.sub(r"&(?:gt|lt|amp|quot|apos|nbsp);?", "", text)
+
+    # Step 3: remove dialogue/chat markers (>>, <<)
     text = re.sub(r">>+", "", text)
     text = re.sub(r"<<+", "", text)
+
+    # Step 4: remove stray < > & characters that survive entity decoding.
+    # These are artifacts of translation-model hallucinations and are
+    # almost never intentional in translated text.
+    text = re.sub(r"[<>&]", " ", text)
+
+    # Step 5: collapse whitespace
     text = re.sub(r"\s+", " ", text).strip()
+
     return text
 
 

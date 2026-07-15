@@ -1,18 +1,7 @@
 """
 nllb_translator.py
 ──────────────────
-NLLB-200 Distilled 600M translation handler.
-
-Used for:
-  - Rare language pairs without a dedicated OPUS-MT model
-  - Languages not covered by Helsinki-NLP (Hindi, Thai, Indonesian, etc.)
-  - Any pair the router cannot match to OPUS-MT
-
-Model is loaded LAZILY — only when first needed.
-This preserves RAM for users who only use common language pairs.
-
-Memory footprint: ~2.4 GB float32
-CPU inference:    ~5–20 seconds per sentence on Intel i7
+NLLB-200 Distilled 600M translation handler with single + batch APIs.
 """
 
 from __future__ import annotations
@@ -27,27 +16,20 @@ from config import NLLB_MODEL_ID
 
 logger = logging.getLogger(__name__)
 
-MAX_INPUT_CHARS: int = 400   # NLLB handles slightly longer inputs than MarianMT
+MAX_INPUT_CHARS: int = 400
+BATCH_SIZE:      int = 4
 
-# ── Singleton ──────────────────────────────────────────────────────────────
 _nllb_pipeline = None
 
 
 def _load_nllb_pipeline():
-    """
-    Load NLLB-200 Distilled 600M pipeline on first call.
-    Subsequent calls return the cached instance.
-
-    Model runs on CPU (device=-1).
-    float32 is used for numerical stability on CPU
-    (float16 has poor support on most CPU backends).
-    """
+    """Load NLLB-200 pipeline once and cache."""
     global _nllb_pipeline
     if _nllb_pipeline is not None:
         return _nllb_pipeline
 
     logger.info(
-        "Loading NLLB-200 Distilled 600M: %s (first-time load, ~2.4GB)...",
+        "Loading NLLB-200 Distilled 600M: %s (first-time ~2.4GB)...",
         NLLB_MODEL_ID,
     )
     tokenizer = AutoTokenizer.from_pretrained(NLLB_MODEL_ID)
@@ -61,15 +43,16 @@ def _load_nllb_pipeline():
         task="translation",
         model=model,
         tokenizer=tokenizer,
-        device=-1,          # CPU
+        device=-1,
         max_length=512,
+        batch_size=BATCH_SIZE,
     )
-    logger.info("NLLB-200 model loaded and cached.")
+    logger.info("NLLB-200 cached.")
     return _nllb_pipeline
 
 
 def _split_text(text: str, max_chars: int = MAX_INPUT_CHARS) -> list[str]:
-    """Split text into NLLB-safe chunks."""
+    """Split long text into NLLB-safe chunks."""
     if len(text) <= max_chars:
         return [text]
 
@@ -105,35 +88,17 @@ def _split_text(text: str, max_chars: int = MAX_INPUT_CHARS) -> list[str]:
 
 
 def translate_with_nllb(text: str, src_nllb: str, tgt_nllb: str) -> str:
-    """
-    Translate text using NLLB-200 Distilled 600M.
+    """Translate a single text via NLLB-200."""
+    if not text or not text.strip():
+        return text
 
-    Parameters
-    ----------
-    text : str
-        Text to translate.
-    src_nllb : str
-        Source NLLB language code (e.g., 'tha_Thai', 'hin_Deva').
-    tgt_nllb : str
-        Target NLLB language code (e.g., 'eng_Latn').
-
-    Returns
-    -------
-    str
-        Translated text, or original if translation fails.
-    """
     try:
         nllb_pipeline = _load_nllb_pipeline()
         chunks = _split_text(text)
         results = []
-
         for chunk in chunks:
             if not chunk.strip():
                 continue
-            logger.debug(
-                "NLLB-200 translating chunk (%s → %s): '%s'",
-                src_nllb, tgt_nllb, chunk[:50],
-            )
             output = nllb_pipeline(
                 chunk,
                 src_lang=src_nllb,
@@ -141,12 +106,53 @@ def translate_with_nllb(text: str, src_nllb: str, tgt_nllb: str) -> str:
                 max_length=512,
             )
             results.append(output[0]["translation_text"])
-
         return " ".join(results)
-
     except Exception as exc:
         logger.error(
             "NLLB-200 translation failed (%s → %s): %s",
             src_nllb, tgt_nllb, exc,
         )
         return text
+
+
+def translate_with_nllb_batch(
+    texts: list[str],
+    src_nllb: str,
+    tgt_nllb: str,
+) -> list[str]:
+    """
+    Batch translate multiple texts via NLLB-200.
+    Preserves input order and passes empty strings through unchanged.
+    """
+    if not texts:
+        return []
+
+    try:
+        nllb_pipeline = _load_nllb_pipeline()
+    except Exception as exc:
+        logger.error("Cannot load NLLB for batch: %s", exc)
+        return list(texts)
+
+    indexed_non_empty = [(i, t) for i, t in enumerate(texts) if t and t.strip()]
+    if not indexed_non_empty:
+        return list(texts)
+
+    inputs = [t for _, t in indexed_non_empty]
+
+    try:
+        outputs = nllb_pipeline(
+            inputs,
+            src_lang=src_nllb,
+            tgt_lang=tgt_nllb,
+            max_length=512,
+            batch_size=BATCH_SIZE,
+        )
+    except Exception as exc:
+        logger.error("NLLB-200 batch call failed: %s", exc)
+        return list(texts)
+
+    results = list(texts)
+    for (idx, _), out in zip(indexed_non_empty, outputs):
+        results[idx] = out["translation_text"]
+
+    return results

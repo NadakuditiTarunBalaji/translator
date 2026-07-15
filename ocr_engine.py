@@ -119,12 +119,27 @@ def _run_ocr_with_reader(
     lang_codes: list[str],
     confidence_threshold: float,
 ) -> list[DetectedRegion]:
-    """Run EasyOCR with a specific reader and return filtered regions."""
+    """
+    Run EasyOCR with settings tuned for challenging documents:
+      - detail=1        : return bounding boxes
+      - paragraph=False : keep individual text regions (not merged)
+      - rotation_info   : try 0°, 90°, 180°, 270° for rotated text
+    """
     reader = _get_reader(lang_codes)
     logger.info("OCR pass with langs=%s", lang_codes)
 
     try:
-        raw_results: list[Any] = reader.readtext(image)
+        raw_results: list[Any] = reader.readtext(
+            image,
+            detail=1,
+            paragraph=False,
+            # Try rotated orientations for vertical Japanese/Korean text
+            rotation_info=[90, 180, 270],
+            # Lower text detection threshold to catch faint text
+            text_threshold=0.6,      # default 0.7
+            low_text=0.3,             # default 0.4
+            link_threshold=0.3,       # default 0.4
+        )
     except Exception as exc:
         logger.warning("OCR failed for %s: %s", lang_codes, exc)
         return []
